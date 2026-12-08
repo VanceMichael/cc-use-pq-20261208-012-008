@@ -2,6 +2,8 @@ export type ErrorDetail = {
   offset?: number;
   frame?: number;
   field?: string;
+  expected?: number | string;
+  actual?: number | string;
 };
 
 export class WireError extends Error {

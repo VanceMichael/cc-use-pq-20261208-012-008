@@ -6,8 +6,8 @@ export const MAX_PACKET_BYTES = 512 * 1024;
 export const MAX_FRAMES = 2048;
 export const MAX_FRAME_BYTES = 4096;
 
-const HEADER_BYTES = 20;
-const FRAME_HEADER_BYTES = 8;
+export const HEADER_BYTES = 20;
+export const FRAME_HEADER_BYTES = 8;
 const HASH_BYTES = 32;
 
 export type Frame = {

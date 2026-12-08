@@ -13,7 +13,7 @@ const SCHEMA = `
   ) STRICT;
   CREATE TABLE packets (
     shipment TEXT NOT NULL REFERENCES shipments(id), id TEXT NOT NULL, device TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('sort','pack','load')), digest TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('sort','pack','load','cabinet')), digest TEXT NOT NULL,
     issued_at INTEGER NOT NULL, rows INTEGER NOT NULL,
     PRIMARY KEY (shipment, id),
     FOREIGN KEY (shipment, device) REFERENCES devices(shipment, id)
@@ -52,6 +52,7 @@ const SCHEMA = `
   CREATE TABLE slots (
     shipment TEXT NOT NULL, load TEXT NOT NULL, position INTEGER NOT NULL,
     carton TEXT NOT NULL, grams INTEGER NOT NULL,
+    compartment TEXT, compartment_position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (shipment, load, position),
     UNIQUE (shipment, load, carton),
     FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet),
@@ -68,7 +69,83 @@ const SCHEMA = `
     PRIMARY KEY (shipment, load),
     FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet)
   ) STRICT;
-  PRAGMA user_version = 1;
+  CREATE TABLE compartments (
+    shipment TEXT NOT NULL, load TEXT NOT NULL, ordinal INTEGER NOT NULL, id TEXT NOT NULL,
+    grams INTEGER NOT NULL CHECK (grams >= 1 AND grams <= 32000000),
+    slot_count INTEGER NOT NULL CHECK (slot_count >= 0 AND slot_count <= 2047),
+    status TEXT NOT NULL CHECK (status IN ('staged','released','waiting','broken')),
+    plan TEXT, error_code TEXT, error_message TEXT, digest TEXT, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (shipment, load, id),
+    UNIQUE (shipment, load, ordinal),
+    FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet)
+  ) STRICT;
+  CREATE TABLE compartment_releases (
+    shipment TEXT NOT NULL, load TEXT NOT NULL, compartment TEXT NOT NULL,
+    operator TEXT NOT NULL, confirmed_at INTEGER NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
+    released_grams INTEGER NOT NULL CHECK (released_grams >= 1),
+    PRIMARY KEY (shipment, load, compartment),
+    FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet),
+    FOREIGN KEY (shipment, load, compartment) REFERENCES compartments(shipment, load, id)
+  ) STRICT;
+  CREATE TABLE packet_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment TEXT, packet TEXT, kind TEXT,
+    source TEXT NOT NULL CHECK (source IN ('ingest','inspect')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('accepted','duplicate','partial','rejected')),
+    code TEXT, message TEXT, detail TEXT NOT NULL DEFAULT '{}',
+    byte_count INTEGER NOT NULL CHECK (byte_count >= 0),
+    input_digest TEXT, created_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX attempt_shipment_id ON packet_attempts(shipment, id);
+  PRAGMA user_version = 2;
+`;
+
+const MIGRATION_V2 = `
+  ALTER TABLE slots ADD COLUMN compartment TEXT;
+  ALTER TABLE slots ADD COLUMN compartment_position INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE compartments (
+    shipment TEXT NOT NULL, load TEXT NOT NULL, ordinal INTEGER NOT NULL, id TEXT NOT NULL,
+    grams INTEGER NOT NULL CHECK (grams >= 1 AND grams <= 32000000),
+    slot_count INTEGER NOT NULL CHECK (slot_count >= 0 AND slot_count <= 2047),
+    status TEXT NOT NULL CHECK (status IN ('staged','released','waiting','broken')),
+    plan TEXT, error_code TEXT, error_message TEXT, digest TEXT, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (shipment, load, id),
+    UNIQUE (shipment, load, ordinal),
+    FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet)
+  ) STRICT;
+  CREATE TABLE compartment_releases (
+    shipment TEXT NOT NULL, load TEXT NOT NULL, compartment TEXT NOT NULL,
+    operator TEXT NOT NULL, confirmed_at INTEGER NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
+    released_grams INTEGER NOT NULL CHECK (released_grams >= 1),
+    PRIMARY KEY (shipment, load, compartment),
+    FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet),
+    FOREIGN KEY (shipment, load, compartment) REFERENCES compartments(shipment, load, id)
+  ) STRICT;
+  CREATE TABLE packet_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment TEXT, packet TEXT, kind TEXT,
+    source TEXT NOT NULL CHECK (source IN ('ingest','inspect')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('accepted','duplicate','partial','rejected')),
+    code TEXT, message TEXT, detail TEXT NOT NULL DEFAULT '{}',
+    byte_count INTEGER NOT NULL CHECK (byte_count >= 0),
+    input_digest TEXT, created_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX attempt_shipment_id ON packet_attempts(shipment, id);
+  PRAGMA user_version = 2;
+`;
+
+const MIGRATION_V2_PACKETS = `
+  CREATE TABLE packets_v2 (
+    shipment TEXT NOT NULL REFERENCES shipments(id), id TEXT NOT NULL, device TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('sort','pack','load','cabinet')), digest TEXT NOT NULL,
+    issued_at INTEGER NOT NULL, rows INTEGER NOT NULL,
+    PRIMARY KEY (shipment, id),
+    FOREIGN KEY (shipment, device) REFERENCES devices(shipment, id)
+  ) STRICT;
+  INSERT INTO packets_v2 (shipment, id, device, kind, digest, issued_at, rows)
+    SELECT shipment, id, device, kind, digest, issued_at, rows FROM packets;
+  DROP TABLE packets;
+  ALTER TABLE packets_v2 RENAME TO packets;
 `;
 
 export class WarehouseError extends Error {
@@ -95,14 +172,25 @@ export class WarehouseDatabase {
       this.sql.exec('PRAGMA busy_timeout = 3000');
       this.sql.exec('PRAGMA journal_mode = WAL');
       this.sql.exec('PRAGMA synchronous = FULL');
-      this.transaction(() => {
-        const version = this.one<{ user_version: number }>('PRAGMA user_version')?.user_version;
-        if (version === 0) {
+      const version = this.one<{ user_version: number }>('PRAGMA user_version')?.user_version ?? 0;
+      if (version === 0) {
+        this.transaction(() => {
           this.sql.exec(SCHEMA);
-        } else if (version !== 1) {
-          throw new WarehouseError('SCHEMA_VERSION', '仓储数据文件版本不受支持', {}, 500);
+        });
+      } else if (version === 1) {
+        // 重建 packets 表以放开 cabinet 类型，需要在事务外临时关闭外键。
+        this.sql.exec('PRAGMA foreign_keys = OFF');
+        try {
+          this.transaction(() => {
+            this.sql.exec(MIGRATION_V2);
+            this.sql.exec(MIGRATION_V2_PACKETS);
+          });
+        } finally {
+          this.sql.exec('PRAGMA foreign_keys = ON');
         }
-      });
+      } else if (version !== 2) {
+        throw new WarehouseError('SCHEMA_VERSION', '仓储数据文件版本不受支持', {}, 500);
+      }
     } catch (error) {
       this.sql.close();
       throw error;

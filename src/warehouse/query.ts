@@ -28,6 +28,30 @@ const LISTS = {
 
 export type Collection = keyof typeof LISTS;
 
+export type CompartmentSummaryRow = {
+  total: number;
+  released: number;
+  staged: number;
+  pending: number;
+  declared_grams: number;
+  released_grams: number;
+};
+
+export type LoadCompartmentRow = {
+  id: string;
+  position: number;
+  grams: number;
+  slot_count: number;
+  status: 'staged' | 'released' | 'waiting' | 'broken';
+  error_code: string | null;
+  error_message: string | null;
+  updated_at: number;
+  digest: string | null;
+  released_operator: string | null;
+  released_at: number | null;
+  receipt_digest: string | null;
+};
+
 export function shipmentSummary(db: WarehouseDatabase, id: string) {
   return db.transaction(() => ({
     shipment: requireShipment(db, id),
@@ -45,6 +69,15 @@ export function shipmentSummary(db: WarehouseDatabase, id: string) {
       SELECT (SELECT count(*) FROM loads WHERE shipment = ? AND canceled_at IS NULL) AS active,
              (SELECT count(*) FROM releases WHERE shipment = ?) AS released
     `, id, id),
+    compartments: db.one<CompartmentSummaryRow>(`
+      SELECT count(*) AS total,
+             coalesce(sum(CASE WHEN status = 'released' THEN 1 ELSE 0 END), 0) AS released,
+             coalesce(sum(CASE WHEN status = 'staged' THEN 1 ELSE 0 END), 0) AS staged,
+             coalesce(sum(CASE WHEN status IN ('waiting','broken') THEN 1 ELSE 0 END), 0) AS pending,
+             coalesce(sum(grams), 0) AS declared_grams,
+             coalesce(sum(CASE WHEN status = 'released' THEN grams ELSE 0 END), 0) AS released_grams
+      FROM compartments WHERE shipment = ?
+    `, id),
   }), true);
 }
 
@@ -89,11 +122,22 @@ export function loadDetail(db: WarehouseDatabase, shipmentId: string, loadId: st
   return db.transaction(() => {
     const load = requireManifest(db, shipmentId, loadId);
     const slots = db.all(`
-      SELECT s.position, s.carton, s.grams, c.grade, c.packet AS packing_packet
+      SELECT s.position, s.carton, s.grams, c.grade, c.packet AS packing_packet,
+             s.compartment, s.compartment_position
       FROM slots s JOIN cartons c ON c.shipment = s.shipment AND c.id = s.carton
       WHERE s.shipment = ? AND s.load = ? ORDER BY s.position
     `, shipmentId, loadId);
+    const compartments = db.all<LoadCompartmentRow>(`
+      SELECT c.id, c.ordinal AS position, c.grams, c.slot_count, c.status,
+             c.error_code, c.error_message, c.updated_at, c.digest,
+             r.operator AS released_operator, r.confirmed_at AS released_at, r.digest AS receipt_digest
+      FROM compartments c
+      LEFT JOIN compartment_releases r
+        ON r.shipment = c.shipment AND r.load = c.load AND r.compartment = c.id
+      WHERE c.shipment = ? AND c.load = ?
+      ORDER BY c.ordinal
+    `, shipmentId, loadId);
     const status = load.released_at !== null ? 'released' : load.canceled_at !== null ? 'canceled' : 'staged';
-    return { load, status, slots };
+    return { load, status, slots, compartments };
   }, true);
 }

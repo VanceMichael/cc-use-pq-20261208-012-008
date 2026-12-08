@@ -1,12 +1,14 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { WireError, identifier } from '../wire/fields.js';
 import { MAX_PACKET_BYTES } from '../wire/envelope.js';
-import { decodePacket } from '../wire/packets.js';
+import { decodeSubmission } from '../wire/packets.js';
 import { WarehouseDatabase, WarehouseError } from '../warehouse/database.js';
 import { ingest, registerShipment } from '../warehouse/intake.js';
 import { cartonDetail, listShipment, loadDetail, shipmentSummary, type Collection } from '../warehouse/query.js';
-import { cancelLoad, confirmRelease, issuedReceipt } from '../dispatch/release.js';
+import { cancelLoad, confirmRelease, issuedReceipt, releaseCompartment, issuedCompartmentReceipt } from '../dispatch/release.js';
 import { decodeReceipt } from '../dispatch/receipt.js';
+import { listAttempts } from '../warehouse/attempts.js';
+import { compartmentDetail, listCompartmentsForLoad, listShipmentCompartments } from '../warehouse/compartments.js';
 
 type Payload = { status: number; result: unknown; binary?: never }
   | { status: number; binary: Buffer; result?: never };
@@ -22,8 +24,12 @@ type Routes =
   | { type: 'packet'; inspect: boolean }
   | { type: 'summary'; shipment: string }
   | { type: 'list'; shipment: string; collection: Collection }
+  | { type: 'attempts'; shipment: string }
+  | { type: 'compartment-list'; shipment: string }
   | { type: 'carton'; shipment: string; carton: string }
   | { type: 'load'; shipment: string; load: string; action: 'view' | 'cancel' | 'release' | 'receipt' }
+  | { type: 'compartment'; shipment: string; load: string; compartment: string; action: 'view' | 'release' | 'receipt'; list?: boolean }
+  | { type: 'load-compartments'; shipment: string; load: string }
   | { type: 'verify' };
 
 class RequestError extends Error {
@@ -38,25 +44,53 @@ function route(url: URL): Routes {
   if (url.pathname === '/packets') return { type: 'packet', inspect: false };
   if (url.pathname === '/packets/inspect') return { type: 'packet', inspect: true };
   if (url.pathname === '/receipts/verify') return { type: 'verify' };
-  const [, root, rawShipment, group, child, final, ...extra] = url.pathname.split('/');
-  if (root !== 'shipments' || !rawShipment || extra.length) {
+  const segments = url.pathname.split('/').filter((segment) => segment.length > 0);
+  if (segments[0] !== 'shipments' || segments.length < 2) {
     throw new RequestError(404, 'ROUTE', '没有此操作入口');
   }
-  const shipment = identifier(rawShipment, 'shipment');
+  const shipment = identifier(segments[1]!, 'shipment');
+  const group = segments[2];
+  const child = segments[3];
+  const final = segments[4];
+  const extra = segments.slice(5);
   if (group === undefined) return { type: 'summary', shipment };
+  if (group === 'attempts' && child === undefined && final === undefined) {
+    return { type: 'attempts', shipment };
+  }
+  if (group === 'compartments' && child === undefined && final === undefined) {
+    return { type: 'compartment-list', shipment };
+  }
   if (child === undefined && collections.has(group as Collection)) {
     return { type: 'list', shipment, collection: group as Collection };
   }
-  if (group === 'cartons' && child && final === undefined) {
+  if (group === 'cartons' && child && final === undefined && extra.length === 0) {
     return { type: 'carton', shipment, carton: identifier(child, 'carton') };
   }
-  if (group === 'loads' && child && (final === undefined || ['cancel', 'release', 'receipt'].includes(final))) {
-    return {
-      type: 'load',
-      shipment,
-      load: identifier(child, 'load'),
-      action: (final ?? 'view') as 'view' | 'cancel' | 'release' | 'receipt',
-    };
+  if (group === 'loads' && child) {
+    const load = identifier(child, 'load');
+    if (final === undefined && extra.length === 0) {
+      return { type: 'load', shipment, load, action: 'view' };
+    }
+    if (final !== undefined && ['cancel', 'release', 'receipt'].includes(final) && extra.length === 0) {
+      return {
+        type: 'load', shipment, load,
+        action: final as 'cancel' | 'release' | 'receipt',
+      };
+    }
+    if (final === 'compartments') {
+      if (child === undefined) {
+        return { type: 'load-compartments', shipment, load };
+      }
+      if (extra.length === 0) {
+        return { type: 'load-compartments', shipment, load };
+      }
+      const compartment = identifier(extra[0]!, 'compartment');
+      const action = (extra[1] ?? 'view') as 'view' | 'release' | 'receipt';
+      if (extra.length > 2 || !['view', 'release', 'receipt'].includes(action)) {
+        throw new RequestError(404, 'ROUTE', '舱位操作入口不存在');
+      }
+      return { type: 'compartment', shipment, load, compartment, action };
+    }
   }
   throw new RequestError(404, 'ROUTE', '没有此操作入口');
 }
@@ -74,6 +108,7 @@ function ensureQuery(url: URL, keys: readonly string[]): void {
 function method(endpoint: Routes): 'GET' | 'POST' {
   if (endpoint.type === 'packet' || endpoint.type === 'verify' || endpoint.type === 'register') return 'POST';
   if (endpoint.type === 'load' && (endpoint.action === 'cancel' || endpoint.action === 'release')) return 'POST';
+  if (endpoint.type === 'compartment' && endpoint.action === 'release') return 'POST';
   return 'GET';
 }
 
@@ -149,8 +184,22 @@ function readOperation(endpoint: Routes, url: URL, db: WarehouseDatabase): Paylo
       return { status: 200, result: shipmentSummary(db, endpoint.shipment) };
     case 'list':
       return { status: 200, result: listShipment(db, endpoint.shipment, endpoint.collection, url.searchParams) };
+    case 'attempts':
+      return { status: 200, result: listAttempts(db, endpoint.shipment, url.searchParams) };
+    case 'compartment-list':
+      return { status: 200, result: { items: listShipmentCompartments(db, endpoint.shipment) } };
     case 'carton':
       return { status: 200, result: cartonDetail(db, endpoint.shipment, endpoint.carton) };
+    case 'load-compartments':
+      return { status: 200, result: { items: listCompartmentsForLoad(db, endpoint.shipment, endpoint.load) } };
+    case 'compartment':
+      if (endpoint.action === 'receipt') {
+        return { status: 200, binary: issuedCompartmentReceipt(db, endpoint.shipment, endpoint.load, endpoint.compartment) };
+      }
+      return {
+        status: 200,
+        result: compartmentDetail(db, endpoint.shipment, endpoint.load, endpoint.compartment),
+      };
     case 'load':
       return endpoint.action === 'receipt'
         ? { status: 200, binary: issuedReceipt(db, endpoint.shipment, endpoint.load) }
@@ -163,7 +212,16 @@ function readOperation(endpoint: Routes, url: URL, db: WarehouseDatabase): Paylo
 function writeOperation(endpoint: Routes, bytes: Buffer, db: WarehouseDatabase): Payload {
   switch (endpoint.type) {
     case 'packet': {
-      if (endpoint.inspect) return { status: 200, result: decodePacket(bytes) };
+      if (endpoint.inspect) {
+        const submission = decodeSubmission(bytes);
+        if (submission.kind === 'cabinet') {
+          return {
+            status: 200,
+            result: { packet: submission.packet, digest: submission.digest, compartments: submission.parses },
+          };
+        }
+        return { status: 200, result: { packet: submission.packet, digest: submission.digest } };
+      }
       const result = ingest(db, bytes);
       return { status: result.outcome === 'duplicate' ? 200 : 201, result };
     }
@@ -177,6 +235,13 @@ function writeOperation(endpoint: Routes, bytes: Buffer, db: WarehouseDatabase):
         return { status: 200, result: cancelLoad(db, endpoint.shipment, endpoint.load, input) };
       }
       const result = confirmRelease(db, endpoint.shipment, endpoint.load, input);
+      return { status: result.outcome === 'released' ? 201 : 200, result };
+    }
+    case 'compartment': {
+      const input = decodeJSON(bytes);
+      const result = releaseCompartment(
+        db, endpoint.shipment, endpoint.load, endpoint.compartment, input,
+      );
       return { status: result.outcome === 'released' ? 201 : 200, result };
     }
     default:
@@ -198,7 +263,7 @@ export function createQuayServer(db: WarehouseDatabase, maxUploads = DEFAULT_UPL
       respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } }, supported);
       return;
     }
-    ensureQuery(url, endpoint.type === 'list' ? ['after', 'limit'] : []);
+    ensureQuery(url, endpoint.type === 'list' || endpoint.type === 'attempts' ? ['after', 'limit'] : []);
     if (supported === 'GET') {
       respond(res, readOperation(endpoint, url, db));
       return;
